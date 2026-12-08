@@ -1,26 +1,30 @@
 # DSH Turn Recovery
 
-这是可独立安装的 DSH 插件，能和工作区治理插件共用一个普通工作 profile。Agent 以「接下来我会查」之类的承诺正常结束回合时，插件可把一次续跑提示放回**自己的同一回合**。整轮只有文字时，明确的立即执行承诺也可进入判定。
+这是一个为 DeepSeek Harness 提供回合续跑和本地诊断的插件。
+
+## 适用场景
+
+- 模型以「接下来我会检查」结束回复，实际工具请求尚未发出，宿主却已正常关闭回合。插件在收尾时判断这类行动承诺，可在同一回合追加一次续跑提示。整轮只有文字时，明确的立即执行承诺也可以进入判定。 [上游讨论 #8594](https://github.com/deepseek-ai/deepseek-harness/discussions/8594)
+- 多步任务还有待办时，模型可能已给出最终回复，用户只好手动发「继续」。上游讨论提出从待办清单触发提醒。本插件根据本轮工具事件和末尾回复作判断，待办状态和交付验收由相应的任务流程管理。 [上游讨论 #5583](https://github.com/deepseek-ai/deepseek-harness/discussions/5583)
 
 - `observe` 是默认模式。记录工具、回合和收尾判断，无模型判定请求和自动续跑。
 - `continue` 在候选回合用同一会话的模型路由做一次短判定，默认最多等 8 秒。判定输入包含有限长度的近期任务请求、末尾回复和工具名及错误概况。正面判定只提出一次续跑，原工具审批仍由宿主处理。用户取消、已有待处理输入、当前回合审批未通过、工具执行结果不明、模型输出被截断和已发现的工具消息组装异常，都优先结束或走宿主原流程。
-- 插件只管回合是否需要再跑一步。项目任务的通过仍由任务版本、产物和验收证据决定。
 
 ## 多个 Session 同时运行
 
-一个 profile 加载一份插件，`mode` 对该 profile 内的会话生效。续跑次数按**会话和回合**分别计算。例如 Supervisor 和 Video Agent 都在第 12 轮，满足条件时各自可以续跑一次。Supervisor 先结束、取消或用完次数，都不会消耗 Video Agent 的次数。两轮都符合条件时，可以各自发出一次模型判定请求。
+一个 profile 加载一份插件，`mode` 对该 profile 内的会话生效。续跑次数按**会话和回合**分别计算。即使两个会话同时处于第 12 轮，满足条件时也各自可以续跑一次。每个会话独立处理判定、取消和回合结束。
 
 续跑只写入触发它的会话自己的下一步队列。跨会话的派单、投递和审批仍由现有工具处理。排查并发时先按 `session_id` 和 `turn` 筛选日志，再用 `message_id` 跟踪同一条续跑消息的入队和领取。不同宿主或重启前后的日志放在一起时，可以用 `instance_id` 区分插件实例。
 
 ## 安装
 
-在 DSH 宿主，用实际普通测试 profile 替换下面的 `governance-test`。
+在 DSH 宿主，用实际的 profile 名称替换下面的 `recovery-test`。
 
 ```sh
-dsh plugin --profile governance-test add github:cyh1995/dsh-turn-recovery#v0.1.0
+dsh plugin --profile recovery-test add github:cyh1995/dsh-turn-recovery#v0.1.0
 ```
 
-仓库根目录就是 DSH bundle，已包含可加载的 `.mjs`，沿用宿主的 `@deepseek-ai/dsh-llm`。若要从本地压缩包安装，在仓库根目录运行 `npm pack --ignore-scripts`，再用 `dsh plugin --profile governance-test add "file:<压缩包绝对路径>"`。普通 profile 可以同时加载工作区治理。若已装其他续跑插件，试点时只启用一个续跑规则。 [DSH 包安装说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md)
+仓库根目录就是 DSH bundle，已包含可加载的 `.mjs`，沿用宿主的 `@deepseek-ai/dsh-llm`。若要从本地压缩包安装，在仓库根目录运行 `npm pack --ignore-scripts`，再用 `dsh plugin --profile recovery-test add "file:<压缩包绝对路径>"`。若已装其他续跑插件，试点时只启用一个续跑规则。 [DSH 包安装说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md)
 
 在 profile 的 `cordis.patch.yml` 加同 ID 配置。以下是观察模式和 Windows 日志路径示例。macOS 改成本机绝对路径。
 
@@ -28,19 +32,20 @@ dsh plugin --profile governance-test add github:cyh1995/dsh-turn-recovery#v0.1.0
 - id: dsh-turn-recovery
   config:
     mode: observe
-    traceDir: 'D:/dsh-private-logs/turn-recovery'
+    traceDir: 'D:/dsh-logs/turn-recovery'
     judgeTimeoutMs: 8000
 ```
 
-重载所选 DSH profile，找 `plugin/ready`。未配置 `traceDir` 时，结构化记录进入 DSH 宿主日志。配置目录后，插件按 UTC 日期追加到 `turn-recovery-YYYY-MM-DD.jsonl`。本地文件写入失败会告警并回退到宿主日志。绑定正常后，先在两个测试会话只读检查同一组无敏感内容的临时文件，比较各自的回合结束；随后将测试 profile 改为 `mode: continue`，重载再试。无需为了验证而开 GPU 或派发跨会话消息。关闭续跑时改回 `observe`。卸载用 `dsh plugin --profile governance-test remove dsh-turn-recovery`。
+重启所选 DSH profile，查找 `plugin/ready`。未配置 `traceDir` 时，结构化记录进入 DSH 宿主日志。配置目录后，插件按 UTC 日期追加到 `turn-recovery-YYYY-MM-DD.jsonl`。本地文件写入失败会告警并回退到宿主日志。先在两个测试会话只读检查同一组临时文件，核对各自的收尾日志。随后可以设置 `mode: continue`，重载配置，再验证两条会话能否各自续跑。关闭续跑时改回 `observe`。卸载用 `dsh plugin --profile recovery-test remove dsh-turn-recovery`。
 
 ## 一次事故怎么取证
 
 先写下 **出事的会话 ID、回合号、时间和正在做的任务 ID**，记下 DSH 宿主、客户端和插件版本。用 `session_id`、`turn` 找收尾和结束记录；有的队列事件没有回合号，再通过同一条 `message_id` 关联。下面以已知会话和回合为例，可在 Windows 的 PowerShell 中读取本地日志。
 
 ```powershell
-$session = '<发生故障的会话 ID>'
-Get-Content 'D:/dsh-private-logs/turn-recovery/turn-recovery-2026-12-08.jsonl' |
+$session = '<会话 ID>'
+$date = '<UTC 日期 yyyy-MM-dd>'
+Get-Content "D:/dsh-logs/turn-recovery/turn-recovery-$date.jsonl" |
   ForEach-Object { $_ | ConvertFrom-Json } |
   Where-Object { $_.session_id -eq $session } |
   Select-Object at, type, turn, step, seq, attempt_id, call_id, message_id, reason, decision
@@ -59,7 +64,7 @@ Get-Content 'D:/dsh-private-logs/turn-recovery/turn-recovery-2026-12-08.jsonl' |
 
 `assistant/message.stream` 保存的是 **Provider 适配器交给 DSH 的规范化流**。若要验证「供应商的 HTTP 响应里确实有完整工具请求，但 DSH 在转换时丢了它」，需要在供应商日志或已授权的本地代理上，用一条专用测试请求保留原始响应事件。关联供应商请求 ID（若有）、时间、目标模型、工具调用 ID 和完成原因；截取相关字段即可。DSH 的规范化流和本插件无法补录适配前已经丢掉的 HTTP 内容。 [流的边界和类型](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/llm-streaming.md)
 
-给现场事故留下三组可关联的材料即可。宿主层用上述事件，任务层为 `workspace_task` 带上任务 ID、版本、负责人和验收项，ComfyUI 层用实际 `prompt_id` 与终态。回调记录和项目原始会话文件留在受控本地目录，Git 放经核对的时间线与必要的脱敏片段。
+如果本次回合启动了外部作业，可带上作业 ID、对应工具调用和最终状态。提交问题时，保留经核对的时间线和必要的脱敏片段，原始会话日志留在本地。
 
 ## 验证
 

@@ -16,13 +16,17 @@ function harness(options = {}) {
   const rows = []
   const judgments = []
   let lastMessage = 0
-  installRecovery({ on: (name, callback) => handlers.set(name, callback) }, {
+  const { taskService, ...config } = options
+  installRecovery({
+    on: (name, callback) => handlers.set(name, callback),
+    get: name => name === 'workspaceTaskRecovery' ? taskService : undefined,
+  }, {
     mode: 'continue',
     judgeTimeoutMs: 1000,
     trace: (type, session, fields) => rows.push({ type, session_id: session?.id, ...fields }),
     judge: async input => { judgments.push(input); return true },
     createUserMessage: message => ({ ...message, role: 'user', id: `message-${++lastMessage}` }),
-    ...options,
+    ...config,
   })
   function open(id, { reply = promise, user = '请查三个文件', source = { kind: 'user' }, priorTool = true } = {}) {
     const events = []
@@ -210,8 +214,77 @@ test('local JSONL correlates request, result, actual inbox admission, claim and 
     assert.equal(row('turn/end').reason, 'completed')
     assert.equal(row('turn/end').turn, 1)
     assert.equal(row('turn/end').session_id, 'lead')
-    assert.equal(row('plugin/ready').plugin_version, '0.1.0')
+    assert.equal(row('plugin/ready').plugin_version, '0.2.0')
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
+})
+
+const pendingReads = {
+  task_id: 'active-task', revision: 3, status: 'ready',
+  completed: 1, remaining: ['/work/B.txt', '/work/C.txt'],
+}
+
+test('a managed task with missing evidence continues without a narrated promise or judge request', async () => {
+  const host = harness({ taskService: {
+    async inspect({ agent, turn, events }) {
+      assert.equal(agent.session.id, 'task-session')
+      assert.equal(turn, 1)
+      assert.ok(events.some(event => event.type === 'tool/result'))
+      return pendingReads
+    },
+  } })
+  const session = host.open('task-session', { reply: '整理完毕，本轮结果如上。' })
+  await session.close()
+  await session.close()
+  assert.equal(host.judgments.length, 0)
+  assert.equal(session.steers.length, 1)
+  const text = session.steers[0].content[0].text
+  assert.match(text, /active-task.*revision 3/)
+  assert.match(text, /\/work\/B\.txt.*\/work\/C\.txt/)
+  const decision = host.rows.find(row => row.decision === 'steer_requested')
+  assert.equal(decision.completed_read_count, 1)
+  assert.equal(decision.pending_read_count, 2)
+  assert.doesNotMatch(JSON.stringify(host.rows), /\/work\//u)
+})
+
+test('managed observation mode, blocked tasks and stale plans do not fall through to the judge', async () => {
+  for (const [mode, status, expected] of [
+    ['observe', 'ready', 'task_candidate_observed'],
+    ['continue', 'waiting', 'task_not_ready'],
+    ['continue', 'stale', 'task_not_ready'],
+    ['continue', 'covered', 'task_not_ready'],
+  ]) {
+    const host = harness({ mode, taskService: { inspect: async () => ({ ...pendingReads, status }) } })
+    const session = host.open('task-session')
+    await session.close()
+    assert.deepEqual(host.decisions(), [expected])
+    assert.equal(host.judgments.length, 0)
+    assert.equal(session.steers.length, 0)
+  }
+})
+
+test('an optional task provider leaves unmanaged turns on the existing path', async () => {
+  const host = harness({ taskService: { inspect: async () => undefined } })
+  const session = host.open('ordinary-session')
+  await session.close()
+  assert.equal(host.judgments.length, 1)
+  assert.equal(session.steers.length, 1)
+})
+
+test('managed inspections respect cancellation and remain isolated across sessions', async () => {
+  const cancel = new AbortController()
+  const host = harness({ taskService: {
+    async inspect({ agent }) {
+      if (agent.session.id === 'first') cancel.abort()
+      return { ...pendingReads, task_id: agent.session.id }
+    },
+  } })
+  const first = host.open('first')
+  const second = host.open('second')
+  await Promise.all([first.close(cancel.signal), second.close()])
+  assert.equal(first.steers.length, 0)
+  assert.equal(second.steers.length, 1)
+  assert.match(second.steers[0].content[0].text, /Workspace task second/)
+  assert.equal(host.judgments.length, 0)
 })

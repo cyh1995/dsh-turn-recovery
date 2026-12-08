@@ -5,10 +5,18 @@
 ## 适用场景
 
 - 模型以「接下来我会检查」结束回复，实际工具请求尚未发出，宿主却已正常关闭回合。插件在收尾时判断这类行动承诺，可在同一回合追加一次续跑提示。整轮只有文字时，明确的立即执行承诺也可以进入判定。 [上游讨论 #8594](https://github.com/deepseek-ai/deepseek-harness/discussions/8594)
-- 多步任务还有待办时，模型可能已给出最终回复，用户只好手动发「继续」。上游讨论提出从待办清单触发提醒。本插件根据本轮工具事件和末尾回复作判断，待办状态和交付验收由相应的任务流程管理。 [上游讨论 #5583](https://github.com/deepseek-ai/deepseek-harness/discussions/5583)
+- 多步任务还有待办时，模型可能已给出最终回复。已登记必读文件的任务可以根据实际工具回执识别漏项，即使最后一句只是普通总结。 [上游讨论 #5583](https://github.com/deepseek-ai/deepseek-harness/discussions/5583)
 
 - `observe` 是默认模式。记录工具、回合和收尾判断，无模型判定请求和自动续跑。
-- `continue` 在候选回合用同一会话的模型路由做一次短判定，默认最多等 8 秒。判定输入包含有限长度的近期任务请求、末尾回复和工具名及错误概况。正面判定只提出一次续跑，原工具审批仍由宿主处理。用户取消、已有待处理输入、当前回合审批未通过、工具执行结果不明、模型输出被截断和已发现的工具消息组装异常，都优先结束或走宿主原流程。
+- `continue` 最多在同一回合追加一次续跑。已登记的文件检查使用任务状态和工具回执。其他候选回合用同一会话的模型路由做一次短判定，默认最多等 8 秒，输入包含有限长度的近期任务请求、末尾回复和工具名及错误概况。原工具审批由宿主处理。用户取消、已有待处理输入、当前回合审批未通过、工具执行结果不明、模型输出被截断和已发现的工具消息组装异常，都优先结束或走宿主原流程。
+
+## 根据任务回执续跑
+
+在同一 profile 加载 [DSH Workspace Governance v0.4.0](https://github.com/cyh1995/dsh-workspace-governance/tree/v0.4.0)，使用 `prompt` 模式和实际工作区路径。执行会话在 `workspace_task` 登记已授权的 `required_reads`。例如登记 A、B、C，只用 DSH 原生 `read` 成功读取 A 后就发送最终总结。收尾检查会识别 B 和 C 缺少成功回执。已有任务需要经执行会话在本轮明确绑定，任务版本和领取状态都要匹配。
+
+- `observe` 写入 `task_candidate_observed`，带任务 ID、版本、完成数和待处理数。诊断日志省略文件路径。
+- `continue` 将缺项清单发到触发它的同一会话和回合，省去额外的模型判定请求。复现时再沿 `steer_requested`、`inbox/queued`、`inbox/claimed` 核对宿主是否续跑。
+- 任务等待、原生后台作业仍在运行或 `read` 由治理插件要求审批时，已登记这条路径的任务会保持当前状态。其他宿主权限仍在工具执行时检查。
 
 ## 多个 Session 同时运行
 
@@ -21,7 +29,7 @@
 在 DSH 宿主，用实际的 profile 名称替换下面的 `recovery-test`。
 
 ```sh
-dsh plugin --profile recovery-test add github:cyh1995/dsh-turn-recovery#v0.1.0
+dsh plugin --profile recovery-test add github:cyh1995/dsh-turn-recovery#v0.2.0
 ```
 
 仓库根目录就是 DSH bundle，已包含可加载的 `.mjs`，沿用宿主的 `@deepseek-ai/dsh-llm`。若要从本地压缩包安装，在仓库根目录运行 `npm pack --ignore-scripts`，再用 `dsh plugin --profile recovery-test add "file:<压缩包绝对路径>"`。若已装其他续跑插件，试点时只启用一个续跑规则。 [DSH 包安装说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md)
@@ -68,4 +76,4 @@ Get-Content "D:/dsh-logs/turn-recovery/turn-recovery-$date.jsonl" |
 
 ## 验证
 
-`npm test` 使用替身宿主和判定，不调用真实模型。已覆盖两个同号会话并行、零工具承诺、审批与取消、判定超时、工具片段未组装、日志字段关联及正文排除。真实 profile 上的加载、来源标记持久化和同回合领取仍要按上面的步骤验收。
+`npm test` 使用替身宿主和判定。已覆盖根据任务回执补查文件、两个同号会话并行、零工具承诺、审批与取消、判定超时、工具片段未组装、日志字段关联及正文排除。真实 profile 上的加载、来源标记持久化和同回合领取仍要按上面的步骤验收。

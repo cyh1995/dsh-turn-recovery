@@ -5,6 +5,7 @@ const STEER = [
   'Respect approval, stop and waiting conditions. If you cannot proceed, state the concrete remaining work or blocker.',
 ].join(' ')
 const PROMISE = /接着|接下来|下一步|我(?:会|将|现在|这就|先|来|再)|\b(?:i(?:['’]ll| will| am going to)|let me|next i)\b/iu
+const TASK_CHECK_TIMEOUT_MS = 3000
 
 function readEvents(session) {
   return session.snapshotEvents?.() ?? session.events ?? []
@@ -40,7 +41,6 @@ function summarize(events, turn) {
   if (content.some(block => block.type !== 'reasoning' && block.type !== 'text')) return undefined
   const reply = contentText(content)
   const calls = window.filter(event => event.type === 'tool/call' && event.data.turn === turn)
-  if (!reply || (!calls.length && !PROMISE.test(reply))) return undefined
   const toolNames = new Map(calls.map(event => [event.data.callId, event.data.name]))
   const approvals = new Map()
   for (const event of window) {
@@ -51,9 +51,9 @@ function summarize(events, turn) {
   const forwarded = window.filter(event => event.type === 'user/message' && event.data.source?.kind === 'agent-message')
   const requests = (forwarded.length ? forwarded : events.filter(event => event.type === 'user/message' && event.data.source?.kind === 'user'))
     .slice(-2).map(event => contentText(event.data.content).slice(0, 1600))
-  if (!requests.some(Boolean)) return undefined
   return {
     turn, step, assistant_seq: assistant.seq, requests,
+    candidate: Boolean(reply && (calls.length || PROMISE.test(reply)) && requests.some(Boolean)),
     ...streamFacts(assistant.data.stream),
     approval_blocked: [...approvals.values()].some(outcome => outcome !== 'allowed-once'),
     hit_output_limit: window.some(event => event.type === 'assistant/message' && event.data.turn === turn &&
@@ -66,7 +66,7 @@ function summarize(events, turn) {
   }
 }
 
-async function judgeWithDeadline(judge, input, turnSignal, timeoutMs) {
+async function withDeadline(run, input, turnSignal, timeoutMs) {
   const deadline = AbortSignal.timeout(timeoutMs)
   const signal = AbortSignal.any([turnSignal, deadline])
   signal.throwIfAborted()
@@ -76,7 +76,7 @@ async function judgeWithDeadline(judge, input, turnSignal, timeoutMs) {
     signal.addEventListener('abort', abort, { once: true })
   })
   try {
-    return await Promise.race([judge({ ...input, signal }), aborted])
+    return await Promise.race([run({ ...input, signal }), aborted])
   } finally {
     signal.removeEventListener('abort', abort)
   }
@@ -205,7 +205,8 @@ export function installRecovery(ctx, { mode, judgeTimeoutMs, trace, judge, creat
     if (state.used.has(turn)) return decision('limit_reached')
     if (state.limited.has(turn)) return decision('model_did_not_stop_normally')
     if (agent.inbox?.nextStep?.length || agent.inbox?.nextTurn?.length) return decision('inbox_pending')
-    const summary = summarize(readEvents(session), turn)
+    const events = readEvents(session)
+    const summary = summarize(events, turn)
     if (!summary) return decision('not_candidate')
     const evidence = { step: summary.step, assistant_seq: summary.assistant_seq }
     if (summary.approval_blocked) return decision('approval_blocked', evidence)
@@ -219,31 +220,57 @@ export function installRecovery(ctx, { mode, judgeTimeoutMs, trace, judge, creat
       if (attempt.finish && attempt.finish !== 'stop') return decision('model_did_not_stop_normally', evidence)
       if (attempt.tools.size || attempt.completeTools.size) return decision('stream_tool_unassembled', evidence)
     }
-    if (mode === 'observe') return decision('candidate_observed', evidence)
-    const started = Date.now()
-    let verdict
+    let task
     try {
-      const route = session.requestHeader?.()?.config
-      if (!route?.provider || !route?.model) return decision('no_judge_route', evidence)
-      const { requests, reply, tools, tools_with_errors } = summary
-      verdict = await judgeWithDeadline(judge, { route, summary: { requests, reply, tools, tools_with_errors } }, signal, judgeTimeoutMs)
-    } catch (error) {
-      const value = signal.aborted ? 'cancelled' : error?.name === 'TimeoutError' ? 'judge_timeout' : 'judge_failed'
-      return decision(value, { ...evidence, judge_ms: Date.now() - started })
+      const service = ctx.get?.('workspaceTaskRecovery')
+      if (service) task = await withDeadline(input => service.inspect(input), { agent, events, turn }, signal, TASK_CHECK_TIMEOUT_MS)
+    } catch {
+      return decision(signal.aborted ? 'cancelled' : 'task_check_failed', evidence)
     }
-    const judged = { ...evidence, judge_ms: Date.now() - started }
-    if (signal.aborted) return decision('cancelled', judged)
-    if (state.used.has(turn)) return decision('limit_reached', judged)
-    if (agent.inbox?.nextStep?.length || agent.inbox?.nextTurn?.length) return decision('inbox_pending', judged)
-    if (verdict !== true) return decision('judge_false', judged)
+
+    let details = evidence
+    let text = STEER
+    if (task) {
+      details = { ...evidence, task_id: task.task_id, task_revision: task.revision,
+        completed_read_count: task.completed, pending_read_count: task.remaining?.length }
+      if (task.status !== 'ready' || !task.remaining?.length) {
+        return decision('task_not_ready', { ...details, task_status: task.status })
+      }
+      if (mode === 'observe') return decision('task_candidate_observed', details)
+      text = [
+        `Workspace task ${task.task_id} at revision ${task.revision} has registered file reads without successful tool results.`,
+        `Use read for the remaining file paths: ${JSON.stringify(task.remaining)}.`,
+        'If the task revision has changed, stop and report the change. Follow the existing task scope, tool permissions and stop conditions. If any check is blocked, report it.',
+      ].join('\n')
+    } else {
+      if (!summary.candidate) return decision('not_candidate', evidence)
+      if (mode === 'observe') return decision('candidate_observed', evidence)
+      const started = Date.now()
+      let verdict
+      try {
+        const route = session.requestHeader?.()?.config
+        if (!route?.provider || !route?.model) return decision('no_judge_route', evidence)
+        const { requests, reply, tools, tools_with_errors } = summary
+        verdict = await withDeadline(judge, { route, summary: { requests, reply, tools, tools_with_errors } }, signal, judgeTimeoutMs)
+      } catch (error) {
+        const value = signal.aborted ? 'cancelled' : error?.name === 'TimeoutError' ? 'judge_timeout' : 'judge_failed'
+        return decision(value, { ...evidence, judge_ms: Date.now() - started })
+      }
+      details = { ...evidence, judge_ms: Date.now() - started }
+      if (verdict !== true) return decision(signal.aborted ? 'cancelled' : 'judge_false', details)
+    }
+
+    if (signal.aborted) return decision('cancelled', details)
+    if (state.used.has(turn)) return decision('limit_reached', details)
+    if (agent.inbox?.nextStep?.length || agent.inbox?.nextTurn?.length) return decision('inbox_pending', details)
     state.used.add(turn)
     let message
     try {
-      message = createUserMessage({ source: SOURCE, content: [{ type: 'text', text: STEER }] })
-      decision('steer_requested', { ...judged, message_id: message.id })
+      message = createUserMessage({ source: SOURCE, content: [{ type: 'text', text }] })
+      decision('steer_requested', { ...details, message_id: message.id })
       agent.steer(message)
     } catch {
-      decision('steer_failed', { ...judged, message_id: message?.id })
+      decision('steer_failed', { ...details, message_id: message?.id })
     }
   })
 }

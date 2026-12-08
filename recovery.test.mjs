@@ -1,0 +1,217 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { installRecovery } from './recovery.mjs'
+import { createTrace } from './trace.mjs'
+
+const text = value => ({ type: 'text', text: value })
+const turn = 1
+const promise = '接下来我会核实这条根因，并检查其余交付项。'
+const nativeStop = [{ type: 'chunk', time: 1, chunk: { type: 'finish', reason: { kind: 'stop' } } }]
+
+function harness(options = {}) {
+  const handlers = new Map()
+  const rows = []
+  const judgments = []
+  let lastMessage = 0
+  installRecovery({ on: (name, callback) => handlers.set(name, callback) }, {
+    mode: 'continue',
+    judgeTimeoutMs: 1000,
+    trace: (type, session, fields) => rows.push({ type, session_id: session?.id, ...fields }),
+    judge: async input => { judgments.push(input); return true },
+    createUserMessage: message => ({ ...message, role: 'user', id: `message-${++lastMessage}` }),
+    ...options,
+  })
+  function open(id, { reply = promise, user = '请查三个文件', source = { kind: 'user' }, priorTool = true } = {}) {
+    const events = []
+    const steers = []
+    const session = {
+      id,
+      snapshotEvents: () => events,
+      requestHeader: () => ({ config: { provider: 'fixture', model: 'fixture-model' } }),
+    }
+    function append(type, data) {
+      const event = { type, seq: events.length + 1, time: 1, data }
+      events.push(event)
+      handlers.get('session/event')(session, event)
+    }
+    const agent = {
+      session,
+      inbox: { nextStep: [], nextTurn: [] },
+      steer(message) {
+        steers.push(message)
+        append('agent/inbox/spliced', { target: 'next-step', inserted: [message] })
+      },
+    }
+    append('turn/start', { turn })
+    append('step/start', { turn, step: 1 })
+    append('user/message', { id: `${id}-input`, source, content: [text(user)] })
+    if (priorTool) {
+      append('assistant/message', { turn, step: 1, message: {
+        content: [{ type: 'tool-call', id: `${id}-call`, name: 'read', arguments: 'PRIVATE_ARGS' }],
+      }, stream: nativeStop })
+      append('tool/call', { turn, step: 1, callId: `${id}-call`, name: 'read', arguments: 'PRIVATE_ARGS' })
+      append('tool/result', { turn, step: 1, message: {
+        toolCallId: `${id}-call`, source: { kind: 'tool', callId: `${id}-call` }, content: [text('PRIVATE_RESULT')],
+      } })
+      append('step/end', { turn, step: 1 })
+      append('step/start', { turn, step: 2 })
+    }
+    const step = priorTool ? 2 : 1
+    append('assistant/message', { turn, step, message: {
+      source: { provider: 'fixture', model: 'fixture-model' }, content: [text(reply)],
+    }, stream: nativeStop })
+    append('step/end', { turn, step })
+    return {
+      agent, append, steers,
+      close: (signal = new AbortController().signal) => handlers.get('agent/turn-stopping')({ agent, turn, signal }),
+      frame: frame => handlers.get('agent/assistant-stream')({ agent, frame }),
+      claim: message => handlers.get('agent/inbox/claimed')({ agent, turn, message }),
+      end: kind => append('turn/end', { turn, reason: { kind } }),
+    }
+  }
+  return { rows, open, judgments, decisions: () => rows.filter(row => row.type === 'recovery/decision').map(row => row.decision) }
+}
+
+test('same turn number is isolated across overlapping sessions and deduplicated within each session', async () => {
+  const pending = []
+  const host = harness({ judge: () => new Promise(resolve => pending.push(resolve)) })
+  const supervisor = host.open('supervisor')
+  const video = host.open('video')
+  const both = [supervisor.close(), video.close()]
+  assert.equal(pending.length, 2)
+  pending.forEach(resolve => resolve(true))
+  await Promise.all(both)
+  assert.equal(supervisor.steers.length, 1)
+  assert.equal(video.steers.length, 1)
+  assert.notEqual(supervisor.steers[0].id, video.steers[0].id)
+  assert.deepEqual(supervisor.steers[0].source, { kind: 'plugin:dsh-turn-recovery' })
+  supervisor.end('completed')
+  await video.close()
+  assert.equal(video.steers.length, 1)
+  assert.equal(host.decisions().at(-1), 'limit_reached')
+})
+
+test('observe identifies an explicit promise with no previous tool and makes no judge request', async () => {
+  const host = harness({ mode: 'observe' })
+  const agent = host.open('supervisor', { priorTool: false })
+  await agent.close()
+  assert.deepEqual(host.decisions(), ['candidate_observed'])
+  assert.equal(host.judgments.length, 0)
+  assert.equal(agent.steers.length, 0)
+})
+
+test('continue catches an explicit no-tool promise, and uses this turn’s forwarded request', async () => {
+  const host = harness()
+  const agent = host.open('video', { priorTool: false, user: '只读检查入口', source: { kind: 'agent-message', senderSessionId: 'supervisor' } })
+  await agent.close()
+  assert.equal(agent.steers.length, 1)
+  assert.deepEqual(host.judgments[0].summary.requests, ['只读检查入口'])
+  assert.deepEqual(host.judgments[0].route, { provider: 'fixture', model: 'fixture-model' })
+})
+
+test('judge false or malformed verdict leaves the turn without a steer', async () => {
+  for (const verdict of [false, 'true']) {
+    const host = harness({ judge: async () => verdict })
+    const agent = host.open('qa')
+    await agent.close()
+    assert.equal(agent.steers.length, 0)
+    assert.deepEqual(host.decisions(), ['judge_false'])
+  }
+})
+
+test('a denial, unknown tool outcome, or existing inbox input takes precedence', async () => {
+  const host = harness()
+  const denied = host.open('denied')
+  denied.append('approval/asked', { id: 'authorization', toolName: 'read', reason: 'PRIVATE_APPROVAL' })
+  denied.append('approval/decided', { id: 'authorization', outcome: 'rejected' })
+  const unknown = host.open('unknown')
+  unknown.append('tool/result', { turn, step: 2, message: { toolCallId: 'unknown-call', isError: true },
+    error: { code: 'TOOL_OUTCOME_UNKNOWN', reason: 'PRIVATE_ERROR' } })
+  const queued = host.open('queued')
+  queued.agent.inbox.nextTurn.push({ id: 'real-input' })
+  for (const agent of [denied, unknown, queued]) {
+    await agent.close()
+    assert.equal(agent.steers.length, 0)
+  }
+  assert.deepEqual(host.decisions(), ['approval_blocked', 'tool_outcome_unknown', 'inbox_pending'])
+  assert.equal(host.judgments.length, 0)
+  assert.doesNotMatch(JSON.stringify(host.rows), /PRIVATE_APPROVAL|PRIVATE_ERROR/)
+})
+
+test('a user stop during the judge cannot wake another turn', async () => {
+  const controller = new AbortController()
+  const host = harness({ judge: async () => { controller.abort(); return true } })
+  const agent = host.open('video')
+  await agent.close(controller.signal)
+  assert.equal(agent.steers.length, 0)
+  assert.deepEqual(host.decisions(), ['cancelled'])
+})
+
+test('timed-out or failed judge lets the conversation end without a steer', async () => {
+  const keepAlive = setTimeout(() => {}, 1000)
+  try {
+    const timeout = harness({ judge: () => new Promise(() => {}), judgeTimeoutMs: 5 })
+    const timed = timeout.open('timed')
+    await timed.close()
+    assert.deepEqual(timeout.decisions(), ['judge_timeout'])
+    assert.equal(timed.steers.length, 0)
+    const failing = harness({ judge: async () => { throw new Error('PRIVATE_PROVIDER_ERROR') } })
+    const agent = failing.open('failing')
+    await agent.close()
+    assert.deepEqual(failing.decisions(), ['judge_failed'])
+    assert.equal(agent.steers.length, 0)
+    assert.doesNotMatch(JSON.stringify(failing.rows), /PRIVATE_PROVIDER_ERROR/)
+  } finally {
+    clearTimeout(keepAlive)
+  }
+})
+
+test('unassembled tool stream and max-tokens are diagnosable without a repeated tool action', async () => {
+  const host = harness()
+  const agent = host.open('video')
+  agent.frame({ type: 'start', attemptId: 'http-attempt', turn, step: 2 })
+  agent.frame({ type: 'chunk', attemptId: 'http-attempt', chunk: {
+    type: 'tool-call-delta', index: 0, id: 'call-fragment', argumentsDelta: 'PRIVATE_STREAM',
+  } })
+  agent.frame({ type: 'chunk', attemptId: 'http-attempt', chunk: { type: 'finish', reason: { kind: 'stop' } } })
+  agent.frame({ type: 'end', attemptId: 'http-attempt', index: 2, outcome: { kind: 'committed', seq: 9 } })
+  await agent.close()
+  assert.deepEqual(host.rows.find(row => row.type === 'adapter/end').tool_delta_ids, ['call-fragment'])
+  const limited = host.open('limited')
+  limited.append('step/start', { turn, step: 3 })
+  limited.append('assistant/message', { turn, step: 3, message: { content: [text(promise)] },
+    stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'max-tokens' } } }] })
+  await limited.close()
+  assert.deepEqual(host.decisions(), ['stream_tool_unassembled', 'model_did_not_stop_normally'])
+  assert.equal(host.judgments.length, 0)
+  assert.doesNotMatch(JSON.stringify(host.rows), /PRIVATE_STREAM/)
+})
+
+test('local JSONL correlates request, result, actual inbox admission, claim and turn outcome without bodies', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-turn-recovery-'))
+  try {
+    const host = harness({ trace: createTrace({}, directory) })
+    const agent = host.open('lead', { user: 'PRIVATE_REQUEST' })
+    await agent.close()
+    agent.claim(agent.steers[0])
+    agent.end('completed')
+    const path = join(directory, readdirSync(directory)[0])
+    const contents = readFileSync(path, 'utf8')
+    assert.doesNotMatch(contents, /PRIVATE_|接下来我会核实/)
+    const rows = contents.trim().split('\n').map(line => JSON.parse(line))
+    const row = type => rows.find(event => event.type === type)
+    assert.equal(row('tool/result').call_id, row('tool/call').call_id)
+    assert.equal(row('recovery/decision').message_id, row('inbox/queued').message_id)
+    assert.equal(row('inbox/queued').message_id, row('inbox/claimed').message_id)
+    assert.equal(row('inbox/queued').target, 'next-step')
+    assert.equal(row('turn/end').reason, 'completed')
+    assert.equal(row('turn/end').turn, 1)
+    assert.equal(row('turn/end').session_id, 'lead')
+    assert.equal(row('plugin/ready').plugin_version, '0.1.0')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})

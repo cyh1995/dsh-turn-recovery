@@ -71,6 +71,7 @@ function harness(options = {}) {
     return {
       agent, append, steers,
       close: (signal = new AbortController().signal) => handlers.get('agent/turn-stopping')({ agent, turn, signal }),
+      closeTurn: (which, signal = new AbortController().signal) => handlers.get('agent/turn-stopping')({ agent, turn: which, signal }),
       frame: frame => handlers.get('agent/assistant-stream')({ agent, frame }),
       claim: message => handlers.get('agent/inbox/claimed')({ agent, turn, message }),
       end: kind => append('turn/end', { turn, reason: { kind } }),
@@ -288,3 +289,94 @@ test('managed inspections respect cancellation and remain isolated across sessio
   assert.match(second.steers[0].content[0].text, /Workspace task second/)
   assert.equal(host.judgments.length, 0)
 })
+
+// --- durable one-continuation-per-turn (survives a plugin reload) ----------
+//
+// `state.used` is a module-instance Set, so HMR or a profile recompose clears
+// it. The limit must therefore also be derivable from the durable session event
+// log. Evidence used: agent/inbox/spliced with target 'next-step' whose inserted
+// message carries the exact plugin source. No text matching is involved.
+
+test('a prior steer in the same turn blocks before any judge request', async () => {
+  let judged = 0
+  const host = harness({ judge: async () => { judged += 1; return true } })
+  const agent = host.open('blocked')
+  await agent.close()
+  assert.equal(agent.steers.length, 1)
+  assert.equal(judged, 1)
+  // second stopping event in the same turn: durable check fires first
+  await agent.close()
+  assert.equal(agent.steers.length, 1)
+  assert.equal(judged, 1, 'the durable limit must not spend a second judge request')
+  assert.deepEqual(host.decisions(), ['steer_requested', 'limit_reached'])
+})
+
+test('the durable limit survives a reload (fresh plugin state, replayed history)', async () => {
+  let judgedFirst = 0
+  const first = harness({ judge: async () => { judgedFirst += 1; return true } })
+  const original = first.open('reload')
+  await original.close()
+  assert.equal(original.steers.length, 1)
+  assert.equal(judgedFirst, 1)
+  const history = original.agent.session.snapshotEvents()
+
+  // A second installRecovery call is what a reload produces: new closures, new
+  // WeakMap, empty `state.used`.
+  let judgedSecond = 0
+  const second = harness({ judge: async () => { judgedSecond += 1; return true } })
+  const replayed = second.open('reload')
+  replayed.agent.session.snapshotEvents = () => history
+  await replayed.close()
+
+  assert.equal(replayed.steers.length, 0, 'a reload must not allow a second continuation')
+  assert.equal(judgedSecond, 0, 'the reloaded process must not pay for a judge request')
+  const row = second.rows.find(entry => entry.type === 'recovery/decision')
+  assert.equal(row.decision, 'limit_reached')
+  assert.equal(row.limit_source, 'event-log')
+  assert.equal(row.prior_message_id, original.steers[0].id)
+})
+
+test('a quoted steer sentence in a user message is not a plugin steer', async () => {
+  let judged = 0
+  const host = harness({ judge: async () => { judged += 1; return true } })
+  // the user echoes the exact steer sentence
+  const agent = host.open('quote', {
+    user: 'You ended the reply while promising an immediate action. 我只是引用这句话',
+  })
+  await agent.close()
+  assert.equal(judged, 1, 'a quoted sentence must still reach the judge')
+  assert.equal(agent.steers.length, 1)
+  assert.deepEqual(host.decisions(), ['steer_requested'])
+})
+
+test('a steer from a previous turn does not limit the current turn', async () => {
+  let judged = 0
+  const host = harness({ judge: async () => { judged += 1; return true } })
+  const agent = host.open('turns')
+  await agent.close()
+  assert.equal(agent.steers.length, 1)
+  assert.equal(judged, 1)
+  // next turn, clean
+  agent.append('turn/end', { turn, reason: { kind: 'completed' } })
+  const nextTurn = turn + 1
+  agent.append('turn/start', { turn: nextTurn })
+  agent.append('user/message', { id: 'turns-next', source: { kind: 'user' }, content: [text('继续')] })
+  agent.append('step/start', { turn: nextTurn, step: 1 })
+  agent.append('assistant/message', { turn: nextTurn, step: 1, message: { content: [text(promise)] }, stream: nativeStop })
+  agent.append('step/end', { turn: nextTurn, step: 1 })
+  await agent.closeTurn(nextTurn)
+  assert.equal(agent.steers.length, 2, 'a new turn may be continued once')})
+
+test('a next-turn targeted splice does not count as a next-step steer', async () => {
+  let judged = 0
+  const host = harness({ judge: async () => { judged += 1; return true } })
+  const agent = host.open('target')
+  agent.append('agent/inbox/spliced', {
+    target: 'next-turn',
+    inserted: [{ id: 'wrong-target', role: 'user', source: { kind: 'plugin:dsh-turn-recovery' }, content: [text(promise)] }],
+  })
+  await agent.close()
+  assert.equal(agent.steers.length, 1, 'next-turn is not a next-step continuation')
+  assert.equal(judged, 1)
+})
+

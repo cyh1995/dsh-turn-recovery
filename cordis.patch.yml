@@ -3,3 +3,5 @@
       name: './index.mjs'
       config:
         mode: observe
+        judgeTimeoutMs: 20000
+        judgeMaxTokens: 512

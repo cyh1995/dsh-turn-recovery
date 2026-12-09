@@ -135,6 +135,54 @@ function traceSession(trace, session, event) {
 
 export function installRecovery(ctx, { mode, judgeTimeoutMs, trace, judge, createUserMessage }) {
   // One Session object per driver. Turn numbers can repeat in other sessions.
+  //
+  // `used` is per module instance, so a reload clears it. `priorSteerInTurn`
+  // below derives the same fact from the durable session event log, which makes
+  // the one-continuation-per-turn rule survive HMR and profile recompose.
+  //
+  // Evidence used (structured only; no text matching):
+  //   - agent/inbox/spliced with data.target === 'next-step', whose inserted
+  //     message carries the exact plugin source. `message_id` is recorded.
+  //   - the injected user/message has data.turn === undefined, so the turn is
+  //     delimited by position: after the last turn/start for that turn, before
+  //     the next turn/start.
+  const priorSteerInTurn = (events, turn) => {
+    let startIdx = -1
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const e = events[i]
+      if (e.type === 'turn/start' && e.data?.turn === turn) { startIdx = i; break }
+    }
+    if (startIdx < 0) return null
+    for (let i = startIdx + 1; i < events.length; i += 1) {
+      const e = events[i]
+      if (e.type === 'turn/start') break
+      if (e.type !== 'agent/inbox/spliced') continue
+      const d = e.data ?? {}
+      if (d.target !== 'next-step') continue
+      for (const message of d.inserted ?? []) {
+        if (message?.source?.kind === SOURCE.kind) {
+          return { message_id: message.id ?? null, seq: e.seq ?? null }
+        }
+      }
+    }
+    return null
+  }
+
+  // Structured diagnostic for a failed judge call.
+  //
+  // Records the failure category, the stage it failed in, any finish reason the
+  // adapter reported, the provider error code and the duration. Deliberately
+  // does NOT record the exception message or stack: model answers, tool bodies
+  // and full exception text stay inside the existing local forensic boundary.
+  // recovery.test.mjs asserts that a thrown provider message never reaches the
+  // trace.
+  const judgeFailureFields = error => ({
+    error_name: String(error?.name ?? ''),
+    error_code: String(error?.code ?? error?.cause?.code ?? ''),
+    finish_kind: String(error?.judgeDiag?.finish_kind ?? ''),
+    judge_stage: String(error?.judgeStage ?? 'stream'),
+  })
+
   const sessionStates = new WeakMap()
   const stateFor = session => {
     let state = sessionStates.get(session)
@@ -245,6 +293,15 @@ export function installRecovery(ctx, { mode, judgeTimeoutMs, trace, judge, creat
     } else {
       if (!summary.candidate) return decision('not_candidate', evidence)
       if (mode === 'observe') return decision('candidate_observed', evidence)
+      // Durable per-turn limit, checked BEFORE paying for a judge request.
+      // `state.used` lives in this module instance, so a reload (HMR or profile
+      // recompose) clears it and the same turn could be steered again. The
+      // structured queue record survives reloads.
+      const prior = priorSteerInTurn(events, turn)
+      if (prior) {
+        state.used.add(turn)
+        return decision('limit_reached', { ...evidence, limit_source: 'event-log', prior_message_id: prior.message_id })
+      }
       const started = Date.now()
       let verdict
       try {
@@ -254,7 +311,11 @@ export function installRecovery(ctx, { mode, judgeTimeoutMs, trace, judge, creat
         verdict = await withDeadline(judge, { route, summary: { requests, reply, tools, tools_with_errors } }, signal, judgeTimeoutMs)
       } catch (error) {
         const value = signal.aborted ? 'cancelled' : error?.name === 'TimeoutError' ? 'judge_timeout' : 'judge_failed'
-        return decision(value, { ...evidence, judge_ms: Date.now() - started })
+        return decision(value, {
+          ...evidence,
+          judge_ms: Date.now() - started,
+          ...judgeFailureFields(error),
+        })
       }
       details = { ...evidence, judge_ms: Date.now() - started }
       if (verdict !== true) return decision(signal.aborted ? 'cancelled' : 'judge_false', details)
@@ -262,6 +323,13 @@ export function installRecovery(ctx, { mode, judgeTimeoutMs, trace, judge, creat
 
     if (signal.aborted) return decision('cancelled', details)
     if (state.used.has(turn)) return decision('limit_reached', details)
+    // Re-check with FRESH events: the judge took seconds, during which another
+    // steer may have been queued, or a reload may have cleared `state.used`.
+    const late = priorSteerInTurn(readEvents(session), turn)
+    if (late) {
+      state.used.add(turn)
+      return decision('limit_reached', { ...details, limit_source: 'event-log', prior_message_id: late.message_id })
+    }
     if (agent.inbox?.nextStep?.length || agent.inbox?.nextTurn?.length) return decision('inbox_pending', details)
     state.used.add(turn)
     let message

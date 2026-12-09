@@ -215,7 +215,7 @@ test('local JSONL correlates request, result, actual inbox admission, claim and 
     assert.equal(row('turn/end').reason, 'completed')
     assert.equal(row('turn/end').turn, 1)
     assert.equal(row('turn/end').session_id, 'lead')
-    assert.equal(row('plugin/ready').plugin_version, '0.2.0')
+    assert.equal(row('plugin/ready').plugin_version, '0.2.1')
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -264,6 +264,54 @@ test('managed observation mode, blocked tasks and stale plans do not fall throug
     assert.equal(session.steers.length, 0)
   }
 })
+
+// Locks the contract with dsh-workspace-governance v0.4.0, whose
+// taskRecoveryService.inspect returns { task_id, revision, status, completed,
+// remaining } and whose status enum includes every value below. Only 'ready'
+// with a non-empty `remaining` may continue; every other status must park.
+test('every governance v0.4.0 inspect status parks except ready with pending reads', async () => {
+  const cases = [
+    ['stale', 'task_not_ready'],
+    ['waiting', 'task_not_ready'],
+    ['covered', 'task_not_ready'],
+    ['read_unavailable', 'task_not_ready'],
+    ['background_running', 'task_not_ready'],
+    ['ready', 'steer_requested'],
+  ]
+  for (const [status, expected] of cases) {
+    const host = harness({ taskService: { inspect: async () => ({ ...pendingReads, status }) } })
+    const session = host.open('task-session')
+    await session.close()
+    assert.deepEqual(host.decisions(), [expected], `status ${status}`)
+    assert.equal(host.judgments.length, 0, `status ${status} must not reach the judge`)
+    assert.equal(session.steers.length, status === 'ready' ? 1 : 0, `status ${status}`)
+  }
+})
+
+test('a ready task with no pending reads is not continued', async () => {
+  const host = harness({
+    taskService: { inspect: async () => ({ ...pendingReads, remaining: [] }) },
+  })
+  const session = host.open('task-session')
+  await session.close()
+  assert.deepEqual(host.decisions(), ['task_not_ready'])
+  assert.equal(session.steers.length, 0)
+})
+
+test('a managed task turn is still continued at most once', async () => {
+  let inspected = 0
+  const host = harness({
+    taskService: { inspect: async () => { inspected += 1; return { ...pendingReads } } },
+  })
+  const session = host.open('task-session')
+  await session.close()
+  assert.equal(session.steers.length, 1)
+  await session.close()
+  assert.equal(session.steers.length, 1, 'the second stopping event must not continue again')
+  assert.equal(inspected, 1, 'the durable limit must short-circuit before a second inspection')
+  assert.deepEqual(host.decisions(), ['steer_requested', 'limit_reached'])
+})
+
 
 test('an optional task provider leaves unmanaged turns on the existing path', async () => {
   const host = harness({ taskService: { inspect: async () => undefined } })

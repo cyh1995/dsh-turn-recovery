@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import { installRecovery } from './recovery.mjs'
 import { createTrace } from './trace.mjs'
 
+const { version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
 const text = value => ({ type: 'text', text: value })
 const turn = 1
 const promise = '接下来我会核实这条根因，并检查其余交付项。'
@@ -145,6 +146,19 @@ test('a denial, unknown tool outcome, or existing inbox input takes precedence',
   assert.doesNotMatch(JSON.stringify(host.rows), /PRIVATE_APPROVAL|PRIVATE_ERROR/)
 })
 
+test('DSH 0.3 cancellation after dispatch blocks the judge and automatic recovery', async () => {
+  const host = harness()
+  const session = host.open('rc1-aborted-tool')
+  session.append('tool/result', {
+    turn, step: 2, message: { toolCallId: 'aborted-call', isError: true },
+    error: { name: 'AbortError', code: 'ABORTED' },
+  })
+  await session.close()
+  assert.deepEqual(host.decisions(), ['tool_outcome_unknown'])
+  assert.equal(host.judgments.length, 0)
+  assert.equal(session.steers.length, 0)
+})
+
 test('a user stop during the judge cannot wake another turn', async () => {
   const controller = new AbortController()
   const host = harness({ judge: async () => { controller.abort(); return true } })
@@ -214,7 +228,7 @@ test('local JSONL correlates request, result, actual inbox admission, claim and 
     assert.equal(row('turn/end').reason, 'completed')
     assert.equal(row('turn/end').turn, 1)
     assert.equal(row('turn/end').session_id, 'lead')
-    assert.equal(row('plugin/ready').plugin_version, '0.2.0')
+    assert.equal(row('plugin/ready').plugin_version, version)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }

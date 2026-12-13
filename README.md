@@ -12,7 +12,7 @@
 
 ## 根据任务回执续跑
 
-在同一 profile 加载 [DSH Workspace Governance v0.4.0](https://github.com/cyh1995/dsh-workspace-governance/tree/v0.4.0)，使用 `prompt` 模式和实际工作区路径。执行会话在 `workspace_task` 登记已授权的 `required_reads`。例如登记 A、B、C，只用 DSH 原生 `read` 成功读取 A 后就发送最终总结。收尾检查会识别 B 和 C 缺少成功回执。已有任务需要经执行会话在本轮明确绑定，任务版本和领取状态都要匹配。
+在同一 profile 加载 [DSH Workspace Governance v0.4.1](https://github.com/cyh1995/dsh-workspace-governance/tree/v0.4.1)，使用 `prompt` 模式和实际工作区路径。执行会话在 `workspace_task` 登记已授权的 `required_reads`。例如登记 A、B、C，只用 DSH 原生 `read` 成功读取 A 后就发送最终总结。收尾检查会识别 B 和 C 缺少成功回执。已有任务需要经执行会话在本轮明确绑定，任务版本和领取状态都要匹配。
 
 - `observe` 写入 `task_candidate_observed`，带任务 ID、版本、完成数和待处理数。诊断日志省略文件路径。
 - `continue` 将缺项清单发到触发它的同一会话和回合，省去额外的模型判定请求。复现时再沿 `steer_requested`、`inbox/queued`、`inbox/claimed` 核对宿主是否续跑。
@@ -29,8 +29,10 @@
 在 DSH 宿主，用实际的 profile 名称替换下面的 `recovery-test`。
 
 ```sh
-dsh plugin --profile recovery-test add github:cyh1995/dsh-turn-recovery#v0.2.0
+dsh plugin --profile recovery-test add github:cyh1995/dsh-turn-recovery#v0.2.1
 ```
+
+`v0.2.1` 支持 DSH `0.3.0-rc.1`。该版本中工具派发后报告 `ABORTED` 时，续跑检查保留宿主结果并停止自动补跑。
 
 仓库根目录就是 DSH bundle，已包含可加载的 `.mjs`，沿用宿主的 `@deepseek-ai/dsh-llm`。若要从本地压缩包安装，在仓库根目录运行 `npm pack --ignore-scripts`，再用 `dsh plugin --profile recovery-test add "file:<压缩包绝对路径>"`。若已装其他续跑插件，试点时只启用一个续跑规则。 [DSH 包安装说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md)
 

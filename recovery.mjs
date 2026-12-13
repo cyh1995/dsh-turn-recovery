@@ -6,6 +6,8 @@ const STEER = [
 ].join(' ')
 const PROMISE = /接着|接下来|下一步|我(?:会|将|现在|这就|先|来|再)|\b(?:i(?:['’]ll| will| am going to)|let me|next i)\b/iu
 const TASK_CHECK_TIMEOUT_MS = 3000
+// DSH 0.3 reports ABORTED when a tool body may have already run.
+const UNCERTAIN_TOOL_RESULTS = new Set(['TOOL_OUTCOME_UNKNOWN', 'TOOL_ABORTED', 'ABORTED'])
 
 function readEvents(session) {
   return session.snapshotEvents?.() ?? session.events ?? []
@@ -62,7 +64,7 @@ function summarize(events, turn) {
     tools: calls.slice(-12).map(event => event.data.name),
     tools_with_errors: window.filter(event => event.type === 'tool/result' && event.data.turn === turn && event.data.message?.isError)
       .slice(-12).map(event => toolNames.get(resultCallId(event.data)) ?? 'unknown'),
-    tool_outcome_unknown: window.some(event => event.type === 'tool/result' && event.data.error?.code === 'TOOL_OUTCOME_UNKNOWN'),
+    tool_outcome_unknown: window.some(event => event.type === 'tool/result' && UNCERTAIN_TOOL_RESULTS.has(event.data.error?.code)),
   }
 }
 

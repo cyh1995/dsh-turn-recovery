@@ -93,3 +93,5 @@ npm run test:dsh
 ```
 
 检查使用官方版本判定函数、插件真实入口及模拟会话。本机升级后再核对实际 profile 的加载路径、版本和日志。旧 tag 或旧副本需一次性换到新版本，原配置和数据目录保持不变。
+
+[GitHub Actions 模板](docs/dsh-compat.yml) 可在每周二及主分支更新时检查 npm 的 DSH `next` 版本。由有工作流写权限的维护者将模板复制到 `.github/workflows/dsh-compat.yml` 并提交后生效。检查只运行测试，不会更新用户的 profile。

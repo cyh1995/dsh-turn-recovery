@@ -29,10 +29,10 @@
 在 DSH 宿主，用实际的 profile 名称替换下面的 `recovery-test`。
 
 ```sh
-dsh plugin --profile recovery-test add github:cyh1995/dsh-turn-recovery#v0.2.1
+dsh plugin --profile recovery-test add github:cyh1995/dsh-turn-recovery#v0.2.2
 ```
 
-`v0.2.1` 支持 DSH `0.3.0-rc.1`。该版本中工具派发后报告 `ABORTED` 时，续跑检查保留宿主结果并停止自动补跑。
+`v0.2.2` 支持 DSH `0.3.0-rc.1` 起的 0.3 系列。工具派发后报告 `ABORTED` 时，续跑检查保留宿主结果并停止自动补跑。
 
 仓库根目录就是 DSH bundle，已包含可加载的 `.mjs`，沿用宿主的 `@deepseek-ai/dsh-llm`。若要从本地压缩包安装，在仓库根目录运行 `npm pack --ignore-scripts`，再用 `dsh plugin --profile recovery-test add "file:<压缩包绝对路径>"`。若已装其他续跑插件，试点时只启用一个续跑规则。 [DSH 包安装说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md)
 
@@ -79,3 +79,17 @@ Get-Content "D:/dsh-logs/turn-recovery/turn-recovery-$date.jsonl" |
 ## 验证
 
 `npm test` 使用替身宿主和判定。已覆盖根据任务回执补查文件、两个同号会话并行、零工具承诺、审批与取消、判定超时、工具片段未组装、日志字段关联及正文排除。真实 profile 上的加载、来源标记持久化和同回合领取仍要按上面的步骤验收。
+
+## DSH 升级与兼容性
+
+同一 0.3 系列的后续 RC 和补丁版无需逐个修改版本号。DSH 读取 package.json 的 engines.dsh，范围止于 0.4 的首个预发布版之前。版本范围只决定能否加载。宿主若改变事件或服务接口，仍需适配和回归。不要关闭兼容检查或长期设置版本豁免。
+
+在独立检出中使用目标 DSH 支持的 Node.js 版本运行下面的检查。示例检验 0.3.0-rc.4，换版时把命令中的包版本一起替换。不要在正在运行的 profile 目录安装测试依赖。
+
+```sh
+npm install --ignore-scripts --no-save --no-package-lock @deepseek-ai/dsh-app-boot@0.3.0-rc.4 @deepseek-ai/dsh-llm@0.3.0-rc.4
+npm test
+npm run test:dsh
+```
+
+检查使用官方版本判定函数、插件真实入口及模拟会话。本机升级后再核对实际 profile 的加载路径、版本和日志。旧 tag 或旧副本需一次性换到新版本，原配置和数据目录保持不变。
